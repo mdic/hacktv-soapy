@@ -83,6 +83,7 @@ typedef struct {
 	uint8_t  ecm_key[7];    /* Key the service key in the ECM is encrypted with */
 	uint8_t  state;         /* Last key selection byte, binds the service key */
 	uint8_t  mask[8];       /* Key XORed with the output of the first run */
+	uint32_t fast_mask;     /* Intervals with none of these bits set use fast reads */
 	uint8_t  emm[64];       /* EMM message */
 	int      emm_len;       /* 0 if no EMM is sent */
 	uint8_t  ecm[44];       /* ECM message, without the fields that change */

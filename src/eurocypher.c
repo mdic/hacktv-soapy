@@ -50,9 +50,6 @@
 /* ECM flags: a control word can be derived for this and all later intervals */
 #define ECM_FLAGS 0xE0
 
-/* The receiver uses fast reads in intervals that are a multiple of this */
-#define FAST_PERIOD 0x2000
-
 /* Packet types */
 #define PT_UNIT      0x00    /* Addressed to one unit */
 #define PT_BROADCAST 0x3F
@@ -724,7 +721,7 @@ static int _job_step(eurocypher_t *e, uint32_t budget)
 		_asic_wait(g, 0);
 		_asic_load(g, j->block);
 		
-		if(e->conditional && (j->cafcnt % FAST_PERIOD) == 0)
+		if(e->conditional && (j->cafcnt & e->fast_mask) == 0)
 		{
 			/* No run, and the first two bytes read are not used */
 			j->bit_clocks = FAST_BIT;
@@ -1176,6 +1173,19 @@ static int _init_captured(eurocypher_t *e, const char *hex)
 	return(VID_OK);
 }
 
+/* Interval bits that select fast reads, which the receiver works out from the programme length */
+static uint32_t _fast_mask(uint32_t window)
+{
+	uint8_t mid = (window >> 8) & 0xFF, v = mid ? mid : window & 0xFF;
+	int n;
+	
+	for(n = 7; n >= 0 && !(v >> n); n--);
+	
+	if(n >= 3) return(mid ? ((1 << (n - 2)) - 1) << 8 | 0xFF : (1 << (n - 2)) - 1);
+	
+	return(mid ? 0xFF >> (2 - n) : 0);
+}
+
 /* Prepare the ECM and its service key, and the EMM if a unit address was given */
 static int _init_conditional(eurocypher_t *e, const char *captured, const char *unit)
 {
@@ -1186,6 +1196,7 @@ static int _init_conditional(eurocypher_t *e, const char *captured, const char *
 	
 	e->conditional = 1;
 	e->key_number = KEY_NUMBER;
+	e->fast_mask = _fast_mask(PROGRAMME_INTERVALS);
 	
 	/* The last key selection byte also binds the service key */
 	e->state = _emm_fields[EMM_SELECT + 2];
