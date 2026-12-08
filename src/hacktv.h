@@ -69,6 +69,8 @@ typedef struct {
 	int luxcrypt;
 	char *eurocrypt;
 	char *eurocypher;
+	char *eurocypher_emm;
+	char *eurocypher_ecm;
 	int acp;
 	int vits;
 	int vitc;

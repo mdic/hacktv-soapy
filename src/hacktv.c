@@ -114,6 +114,8 @@ static void print_usage(void)
 		"      --double-cut               Enable D/D2-MAC double cut video scrambling.\n"
 		"      --eurocrypt <mode>         Enable Eurocrypt conditional access for D/D2-MAC.\n"
 		"      --eurocypher <mode>        Enable BSB Eurocypher conditional access for D-MAC.\n"
+		"      --eurocypher-emm <addr>    Send a Eurocypher EMM to the unit with this address.\n"
+		"      --eurocypher-ecm <hex>     Eurocypher ECM parameters captured from a receiver.\n"
 		"      --ec-mat-rating <rating>   Enable Eurocrypt maturity rating.\n"
 		"      --ec-ppv <pnum,cost>       Enable Eurocrypt PPV.\n"
 		"      --scramble-audio           Scramble audio data when using D/D2-MAC modes.\n"
@@ -457,6 +459,8 @@ enum {
 	_OPT_LUXCRYPT,
 	_OPT_EUROCRYPT,
 	_OPT_EUROCYPHER,
+	_OPT_EUROCYPHER_EMM,
+	_OPT_EUROCYPHER_ECM,
 	_OPT_ACP,
 	_OPT_VITS,
 	_OPT_VITC,
@@ -554,6 +558,8 @@ int main(int argc, char *argv[])
 		{ "double-cut",     no_argument,       0, _OPT_DOUBLE_CUT },
 		{ "eurocrypt",      required_argument, 0, _OPT_EUROCRYPT },
 		{ "eurocypher",     required_argument, 0, _OPT_EUROCYPHER },
+		{ "eurocypher-emm", required_argument, 0, _OPT_EUROCYPHER_EMM },
+		{ "eurocypher-ecm", required_argument, 0, _OPT_EUROCYPHER_ECM },
 		{ "scramble-audio", no_argument,       0, _OPT_SCRAMBLE_AUDIO },
 		{ "syster",         required_argument, 0, _OPT_SYSTER },
 		{ "key-table-1",    no_argument,       0, _OPT_SYSTER_KT1 },
@@ -584,6 +590,8 @@ int main(int argc, char *argv[])
 		{ "double-cut",     no_argument,       0, _OPT_DOUBLE_CUT },
 		{ "eurocrypt",      required_argument, 0, _OPT_EUROCRYPT },
 		{ "eurocypher",     required_argument, 0, _OPT_EUROCYPHER },
+		{ "eurocypher-emm", required_argument, 0, _OPT_EUROCYPHER_EMM },
+		{ "eurocypher-ecm", required_argument, 0, _OPT_EUROCYPHER_ECM },
 		{ "ec-mat-rating",  required_argument, 0, _OPT_EC_MAT_RATING },
 		{ "ec-ppv",         optional_argument, 0, _OPT_EC_PPV },
 		{ "scramble-audio", no_argument,       0, _OPT_SCRAMBLE_AUDIO },
@@ -672,6 +680,8 @@ int main(int argc, char *argv[])
 	s.findkey = 0;
 	s.eurocrypt = NULL;
 	s.eurocypher = NULL;
+	s.eurocypher_emm = NULL;
+	s.eurocypher_ecm = NULL;
 	s.syster = NULL;
 	s.d11 = NULL;
 	s.systercnr = NULL;
@@ -1078,6 +1088,14 @@ int main(int argc, char *argv[])
 		
 		case _OPT_EUROCYPHER: /* --eurocypher */
 			s.eurocypher = optarg;
+			break;
+		
+		case _OPT_EUROCYPHER_EMM: /* --eurocypher-emm */
+			s.eurocypher_emm = optarg;
+			break;
+		
+		case _OPT_EUROCYPHER_ECM: /* --eurocypher-ecm */
+			s.eurocypher_ecm = optarg;
 			break;
 		
 		case _OPT_EUROCRYPT: /* --eurocrypt */
@@ -1694,6 +1712,8 @@ int main(int argc, char *argv[])
 		}
 		
 		vid_conf.eurocypher = s.eurocypher;
+		vid_conf.eurocypher_emm = s.eurocypher_emm;
+		vid_conf.eurocypher_ecm = s.eurocypher_ecm;
 	}
 	
 	if(s.acp)

@@ -257,6 +257,8 @@ typedef struct {
 	char *ec_ppv;
 	int nodate;
 	char *eurocypher;
+	char *eurocypher_emm;
+	char *eurocypher_ecm;
 	
 	/* RGB weights, should add up to 1.0 */
 	double rw_co;

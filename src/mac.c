@@ -286,7 +286,7 @@ static void _prbs1_reset(mac_t *s, uint8_t fcnt)
 
 static void _prbs2_reset(mac_t *s, uint8_t fcnt)
 {
-	uint64_t iw = _prbs_generate_iw(s->cw, fcnt);
+	uint64_t iw = _prbs_generate_iw(s->cw_video, fcnt);
 	
 	s->sr3 = iw & MAC_PRBS_SR3_MASK;
 	s->sr4 = (iw >> 31) & MAC_PRBS_SR4_MASK;
@@ -1144,7 +1144,7 @@ int mac_init(vid_t *s)
 	mac->black_ref_right   = round(s->pixel_rate * (695.0 / MAC_CLOCK_RATE));
 	
 	/* Setup PRBS */
-	mac->cw = MAC_PRBS_CW_FA;
+	mac->cw = mac->cw_video = MAC_PRBS_CW_FA;
 	
 	/* Quick and dirty sample rate conversion array */
 	for(x = 0; x < MAC_WIDTH; x++)

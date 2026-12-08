@@ -30,6 +30,9 @@
 /* Frames between ECM repeats, about half a second */
 #define EUROCYPHER_ECM_INTERVAL 12
 
+/* Frames between EMM repeats, about five seconds */
+#define EUROCYPHER_EMM_INTERVAL 256*2
+
 /* Cipher clocks of control word derivation done per frame */
 #define EUROCYPHER_CLOCKS_PER_FRAME 20000
 
@@ -46,6 +49,7 @@ typedef struct {
 	uint8_t  shift;         /* Output byte being assembled */
 	int      busy;          /* Output byte is not ready yet */
 	uint32_t clk;           /* Cipher clocks since the last start */
+	uint8_t  bit_clocks;    /* Cipher clocks per output bit */
 	
 	uint16_t divider;       /* Free running clock divider */
 	int      run_pending;   /* A run is waiting for the divider */
@@ -62,7 +66,8 @@ typedef struct {
 	uint32_t cafcnt;        /* Interval the control word is for */
 	uint8_t  seed[4];
 	uint8_t  block[8];      /* Intermediate block between the two runs */
-	uint8_t  cw[8];
+	uint8_t  bit_clocks;    /* Cipher clocks per bit of the second run's output */
+	uint8_t  cw[2][8];      /* For sound and data, and for the picture */
 	uint8_t  chain[4];      /* Seed of the following interval */
 	
 } eurocypher_job_t;
@@ -71,16 +76,26 @@ typedef struct {
 	
 	int      shown;         /* --showecm header has been printed */
 	
+	int      conditional;   /* Conditional mode, otherwise free access */
+	uint8_t  category;      /* Category the ECMs are addressed to */
+	uint8_t  unit[5];       /* Address of the unit the EMM is for, LSB first */
+	uint8_t  key_number;    /* Number of the ECM key, 0 in free access mode */
+	uint8_t  ecm_key[7];    /* Key the service key in the ECM is encrypted with */
+	uint8_t  state;         /* Last key selection byte, binds the service key */
+	uint8_t  mask[8];       /* Key XORed with the output of the first run */
+	uint8_t  emm[64];       /* EMM message */
+	int      emm_len;       /* 0 if no EMM is sent */
+	uint8_t  ecm[44];       /* ECM message, without the fields that change */
+	
 	uint32_t cafcnt;        /* Interval on air */
 	uint8_t  seed[4];       /* ECM seed for it */
-	uint8_t  cw[8];         /* Control word derived from the seed */
+	uint8_t  cw[2][8];      /* Control words: sound and data, and the picture */
 	uint8_t  chain[4];      /* Seed of the next interval */
-	uint64_t iw;            /* Control word packed for the PRBS */
-	uint64_t last_iw;       /* The previous interval's */
+	uint64_t iw[2][2];      /* Both packed for the PRBS: the last interval's and the current */
 	
 	eurocypher_job_t job;   /* Next interval's derivation */
 	
-	uint8_t  ecm_pkt[MAC_PAYLOAD_BYTES];
+	uint8_t  pkt[MAC_PAYLOAD_BYTES];
 	
 } eurocypher_t;
 

@@ -16,15 +16,13 @@
 /* You should have received a copy of the GNU General Public License     */
 /* along with this program.  If not, see <http://www.gnu.org/licenses/>. */
 
-/* -=- BSB Eurocypher -=-
- *
- * The receiver derives each control word from four seed bytes in the ECM and
- * the conditional access frame count, using its built-in cipher block. */
+/* -=- BSB Eurocypher -=- */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <ctype.h>
 
 #include "video.h"
 #include "mac.h"
@@ -43,13 +41,86 @@
 #define SBOX_5_OUT 0xBF7CC80120916E7FULL
 #define SBOX_5_FB  0x89F16F487662067EULL
 
-#define CLOCKS_PER_BIT 62    /* Cipher clocks per output bit */
+#define SLOW_BIT       62    /* Cipher clocks per output bit */
+#define FAST_BIT       2     /* The same for a fast read */
 #define RUN_TICK       264   /* Cipher clocks per run counter step */
 #define RUN_END        0xFF  /* Run counter value that ends a run */
 #define FIRST_RUN_MODE 0x04  /* Run counter start value of the first run */
 
 /* ECM flags: a control word can be derived for this and all later intervals */
 #define ECM_FLAGS 0xE0
+
+/* The receiver uses fast reads in intervals that are a multiple of this */
+#define FAST_PERIOD 0x2000
+
+/* Packet types */
+#define PT_UNIT      0x00    /* Addressed to one unit */
+#define PT_BROADCAST 0x3F
+#define PT_CATEGORY  0xC7    /* Addressed to a category of units */
+
+/* Data bytes in a Golay protected packet */
+#define PACKET_DATA 45
+
+/* Category the ECMs are addressed to, unless one is given on the command line */
+#define CATEGORY 0xEC
+
+/* A parameter the unit holds alongside its keys */
+#define UNIT_PARAM 0xEC
+
+/* Number of the ECM key, unless one is given on the command line */
+#define KEY_NUMBER 0x01
+
+/* Message type of an EMM that delivers a key */
+#define EMM_TYPE 0xFE
+
+/* Unit key the EMM uses: 0xC0 for key 0, 0xC5 for key 1, 0xCA for key 2, 0xCF for key 3 */
+#define EMM_UNIT_KEY 0xCF
+
+/* EMM fields, in the order the receiver hands them to its security processor */
+enum {
+	EMM_CTRL     = 0,    /* Fields the unit is to store, and the kind of key */
+	EMM_DATA     = 1,    /* Encrypted ECM key and its number, 8 bytes */
+	EMM_PARAM    = 9,    /* 5 bytes, not sent: the unit uses the ones it holds */
+	EMM_SELECT   = 14,   /* Selects the unit keys, 3 bytes */
+	EMM_UNIT     = 17,   /* 6 bytes */
+	EMM_CATEGORY = 23,
+	EMM_SHARED   = 24,   /* Shared address and key, 11 bytes, not sent or used */
+	EMM_HELD     = 35,   /* 7 bytes the receiver adds, zero for this EMM */
+	EMM_PERM     = 42,   /* Permissions, 64 bytes */
+	EMM_TAG      = 106,
+	EMM_FIELDS   = 107,
+};
+
+/* Parameters of an ECM captured from a receiver */
+enum {
+	CAP_CATEGORY   = 0,
+	CAP_KEY_NUMBER = 1,
+	CAP_OPTIONS    = 2,
+	CAP_PERM       = 3,  /* 2 bytes */
+	CAP_MODE       = 5,
+	CAP_TIERS      = 6,  /* 8 bytes */
+	CAP_KEY        = 14, /* The two encrypted service keys, 8 bytes each */
+	CAP_BYTES      = 30,
+};
+
+/* ECM fields in conditional mode */
+enum {
+	ECM_LEN        = 0,
+	ECM_PROGRAMME  = 1,
+	ECM_KEY_NUMBER = 2,
+	ECM_WINDOW     = 3,  /* Programme length in intervals */
+	ECM_END        = 6,  /* Interval the programme ends in, and the seed's parity */
+	ECM_OPTIONS    = 9,
+	ECM_PERM       = 10, /* Permissions the unit must and must not hold */
+	ECM_KEY        = 12, /* Service key encrypted with the ECM key, 8 bytes */
+	ECM_KEY2       = 20, /* The same, for a unit already holding the next ECM key */
+	ECM_MODE       = 28,
+	ECM_RATING     = 29,
+	ECM_TIERS      = 30, /* 8 bytes */
+	ECM_SEED       = 38,
+	ECM_CRC        = 42,
+	ECM_BYTES      = 44,
+};
 
 enum {
 	JOB_IDLE,
@@ -86,8 +157,56 @@ static const uint8_t _lut[128] = {
 	0x63, 0x93, 0xB7, 0x27, 0xF4, 0x8D, 0x16, 0xC9,
 };
 
-/* Key used in free access mode, XORed with the output of the first run.
- * The last byte is the XOR of the other seven */
+/* Position in the key that each round of the block cipher starts from */
+static const uint8_t _round_key[24] = {
+	1, 6, 2, 5, 1, 4, 0, 3,
+	6, 4, 0, 2, 1, 0, 2, 5,
+	1, 3, 4, 3, 6, 5, 5, 2,
+};
+
+/* Run counter start value of each round, 0 for a plain read */
+static const uint8_t _round_mode[24] = {
+	0xE1, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0xE1,
+};
+
+/* The four secret keys of unit E019645D, recovered by power analysis */
+static const uint8_t _unit_keys[4][7] = {
+	{ 0x9A, 0x39, 0x49, 0x5A, 0x80, 0x40, 0xB3 },
+	{ 0x12, 0x71, 0xAF, 0x1E, 0x3D, 0x85, 0x05 },
+	{ 0x58, 0xD5, 0x9A, 0xE0, 0x7E, 0xCE, 0xC5 },
+	{ 0xFF, 0xAE, 0xDA, 0x58, 0xC8, 0x07, 0x3B },
+};
+
+/* The ECM key, fixed so a unit that has it needs no further EMM */
+static const uint8_t _ecm_key[7] = {
+	0x45, 0x43, 0x4D, 0x20, 0x4B, 0x45, 0x59,
+};
+
+static const uint8_t _emm_fields[EMM_PERM + 1] = {
+	0x16,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00,
+	EMM_UNIT_KEY, 0xC1, 0xC2,
+	0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0x00,
+	CATEGORY,
+	0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x02,
+};
+
+/* ECM fields that do not change */
+static const uint8_t _ecm_fields[ECM_BYTES] = {
+	[ECM_LEN]     = ECM_BYTES,
+	[ECM_OPTIONS] = 0x80,
+	[ECM_PERM]    = 0x01, 0x00,
+	[ECM_MODE]    = 0x81,
+	[ECM_TIERS]   = 0x0F,
+};
+
+/* Free access key, XORed with the first run's output. The last byte is the XOR of the rest */
 static const uint8_t _free_access_mask[8] = {
 	0x41, 'T', 'u', 'r', 'i', 'n', 'g', 0x72,
 };
@@ -207,8 +326,7 @@ static uint16_t _run_counter_next(uint16_t v)
 	return(n);
 }
 
-/* Advance the cipher block by one clock. The cipher is frozen while an
- * output byte is waiting to be read */
+/* Advance the cipher block by one clock, unless an output byte is waiting to be read */
 static void _asic_clock(eurocypher_asic_t *g)
 {
 	int tick = (g->divider == 0);
@@ -225,6 +343,7 @@ static void _asic_clock(eurocypher_asic_t *g)
 		g->running = 1;
 		g->busy = 1;
 		g->clk = 0;
+		g->bit_clocks = SLOW_BIT;
 	}
 	
 	if(!g->busy)
@@ -242,7 +361,7 @@ static void _asic_clock(eurocypher_asic_t *g)
 		}
 	}
 	
-	if(g->clk % CLOCKS_PER_BIT == CLOCKS_PER_BIT - 1)
+	if((g->clk + 1) % g->bit_clocks == 0)
 	{
 		g->shift = (g->shift << 1) | g->out;
 	}
@@ -251,7 +370,7 @@ static void _asic_clock(eurocypher_asic_t *g)
 	g->clk++;
 	
 	/* A run ends on the byte boundary after the counter expires */
-	if(g->clk % (8 * CLOCKS_PER_BIT) == 0 && !g->running)
+	if(g->clk % (8 * g->bit_clocks) == 0 && !g->running)
 	{
 		g->busy = 0;
 	}
@@ -283,8 +402,7 @@ static void _asic_start_run(eurocypher_asic_t *g, uint8_t mode)
 	}
 }
 
-/* Clock the block until a byte is ready, or for at most budget clocks.
- * A budget of 0 means no limit. Returns 1 if a byte is ready */
+/* Clock the block for budget clocks, 0 for no limit. Returns 1 if a byte is ready */
 static int _asic_wait(eurocypher_asic_t *g, uint32_t budget)
 {
 	if(budget == 0)
@@ -299,8 +417,8 @@ static int _asic_wait(eurocypher_asic_t *g, uint32_t budget)
 	return(!g->busy);
 }
 
-/* Read the next output byte. The read starts the following byte */
-static uint8_t _asic_read_byte(eurocypher_asic_t *g)
+/* Read the next output byte, and start the following one at bit_clocks per bit */
+static uint8_t _asic_read(eurocypher_asic_t *g, uint8_t bit_clocks)
 {
 	uint8_t v;
 	
@@ -310,8 +428,14 @@ static uint8_t _asic_read_byte(eurocypher_asic_t *g)
 	
 	g->busy = 1;
 	g->clk = 0;
+	g->bit_clocks = bit_clocks;
 	
 	return(v);
+}
+
+static uint8_t _asic_read_byte(eurocypher_asic_t *g)
+{
+	return(_asic_read(g, SLOW_BIT));
 }
 
 /* Exchange two bits of a 32-bit field held as four bytes */
@@ -323,8 +447,7 @@ static void _swp(uint8_t f[4], uint8_t a, uint8_t b)
 	f[b >> 3] ^= x << (b & 7);
 }
 
-/* Shuffle a 32-bit field. Each round swaps a fixed bit with one chosen
- * by the next cipher output byte */
+/* Shuffle a 32-bit field: swap fixed bits with ones the cipher output chooses */
 static void _shuffle(eurocypher_asic_t *g, uint8_t f[4])
 {
 	int i;
@@ -337,35 +460,249 @@ static void _shuffle(eurocypher_asic_t *g, uint8_t f[4])
 	}
 }
 
-/* Begin deriving the control word for an interval */
-static void _job_start(eurocypher_job_t *j, const uint8_t seed[4], uint32_t cafcnt)
+/* Fill a buffer with random bytes. vid_init() seeds the PRNG */
+static void _random(uint8_t *out, int len)
 {
+	int i;
+	
+	for(i = 0; i < len; i++)
+	{
+		out[i] = rand() & 0xFF;
+	}
+}
+
+static void _xor(uint8_t *out, const uint8_t *a, const uint8_t *b, int len)
+{
+	while(len--) out[len] = a[len] ^ b[len];
+}
+
+/* Write a 20-bit count, LSByte first */
+static void _put20(uint8_t *out, uint32_t v)
+{
+	out[0] = (v >>  0) & 0xFF;
+	out[1] = (v >>  8) & 0xFF;
+	out[2] = (v >> 16) & 0x0F;
+}
+
+/* One round of the block cipher: the output byte for seven block bytes and the key */
+static uint8_t _round(eurocypher_asic_t *g, const uint8_t d[8], const uint8_t k[7], int r)
+{
+	uint8_t in[8];
+	uint16_t sum;
+	int i;
+	
+	/* Add the key to the block, rotated differently each round */
+	for(sum = 0, i = 0; i < 7; i++)
+	{
+		sum = k[i] + d[6 - i] + (sum >> 8);
+		in[(_round_key[r] + i + 1) % 7] = sum & 0xFF;
+	}
+	
+	in[(_round_key[r] + 1) % 7] += sum >> 8;
+	
+	for(in[7] = 0, i = 0; i < 7; i++)
+	{
+		in[7] ^= in[i];
+	}
+	
+	_asic_wait(g, 0);
+	_asic_load(g, in);
+	
+	if(_round_mode[r])
+	{
+		_asic_start_run(g, _round_mode[r]);
+	}
+	else
+	{
+		_asic_read_byte(g);
+	}
+	
+	return(_asic_read_byte(g));
+}
+
+/* Decrypt an 8-byte block in place with a 7-byte key */
+static void _decrypt(eurocypher_asic_t *g, uint8_t d[8], const uint8_t k[7])
+{
+	uint8_t fb;
+	int r;
+	
+	for(r = 23; r >= 0; r--)
+	{
+		/* The output byte is fed back into the block */
+		fb = _round(g, d, k, r) ^ d[7];
+		memmove(&d[1], &d[0], 7);
+		d[0] = fb;
+	}
+}
+
+/* Encrypt an 8-byte block in place with a 7-byte key */
+static void _encrypt(eurocypher_asic_t *g, uint8_t d[8], const uint8_t k[7])
+{
+	uint8_t fb;
+	int r;
+	
+	for(r = 0; r < 24; r++)
+	{
+		fb = d[0];
+		memmove(&d[0], &d[1], 7);
+		d[7] = _round(g, d, k, r) ^ fb;
+	}
+}
+
+/* Mix an 8-byte block in place with a 7-byte key */
+static void _permute(uint8_t d[8], const uint8_t k[7])
+{
+	uint8_t v, t;
+	int n, h;
+	
+	for(n = 0x6F; n >= 0; n--)
+	{
+		h = n >> 1;
+		
+		if(n & 1)
+		{
+			v = d[(h + 1) & 7] ^ d[(h - 1) & 7];
+		}
+		else
+		{
+			v  = (d[(h + 1) & 7] << 4) | (d[h & 7] >> 4);
+			v ^= (d[(h - 1) & 7] << 4) | (d[(h - 2) & 7] >> 4);
+		}
+		
+		v ^= k[(0x6F - n) % 7];
+		t = _lut[v & 0x7F];
+		
+		if(n & 1)
+		{
+			d[h & 7] ^= (v & 0x80 ? t & 0xF0 : t << 4);
+		}
+		else
+		{
+			d[h & 7] ^= (v & 0x80 ? t >> 4 : t & 0x0F);
+		}
+	}
+}
+
+/* out = in decrypted with the key, XORed with in */
+static void _mix(eurocypher_asic_t *g, uint8_t out[8], const uint8_t in[8], const uint8_t k[7])
+{
+	uint8_t d[8];
+	
+	memcpy(d, in, 8);
+	_decrypt(g, d, k);
+	_xor(out, d, in, 8);
+}
+
+/* Key fields of each EMM step, and their lengths, in the order the unit undoes them last */
+static const uint8_t _emm_step[7][2] = {
+	{ EMM_HELD, 7 }, { EMM_UNIT, 5 }, { EMM_PERM, 4 },
+	{ EMM_PERM + 12, 7 }, { EMM_PERM + 27, 7 }, { EMM_PERM + 42, 7 }, { EMM_PERM + 57, 7 },
+};
+
+/* Work out the EMM data block that a unit decrypts to the ECM key and its number */
+static void _emm_seal(eurocypher_asic_t *g, const uint8_t unit[4], uint8_t *f, const uint8_t ecm_key[7])
+{
+	const uint8_t *keys[2] = { _unit_keys[f[EMM_SELECT] & 3], _unit_keys[(f[EMM_SELECT] >> 2) & 3] };
+	uint8_t id[8], d[8], e[8], k[8], bind[8];
+	int i;
+	
+	/* The unit's address and parameter, and the key selection */
+	memcpy(&id[0], unit, 4);
+	id[4] = UNIT_PARAM;
+	memcpy(&id[5], &f[EMM_SELECT], 3);
+	
+	/* Derive a key for this EMM from the two selected unit keys */
+	memcpy(d, id, 8);
+	
+	for(i = 0; i < 2; i++)
+	{
+		memcpy(k, id, 8);
+		_permute(k, keys[i]);
+		_mix(g, d, d, k);
+	}
+	
+	_permute(d, keys[0]);
+	
+	/* The key number and the category take the place of a shared address */
+	memset(e, 0, 8);
+	e[0] = f[EMM_TAG];
+	e[1] = f[EMM_CATEGORY];
+	memcpy(&e[5], &f[EMM_SELECT], 3);
+	_permute(e, d);
+	
+	/* The fields the unit binds the key to */
+	bind[0] = f[EMM_CTRL];
+	bind[1] = f[EMM_UNIT + 5];
+	memcpy(&bind[2], &f[EMM_PARAM], 5);
+	bind[7] = f[EMM_CATEGORY];
+	
+	/* Start from the ECM key and its number, and work back through the unit's steps */
+	memcpy(d, ecm_key, 7);
+	d[7] = f[EMM_TAG];
+	_xor(d, d, unit, 4);
+	
+	for(i = 0; i < 7; i++)
+	{
+		/* The third step binds the fields, the later ones chain in the permissions */
+		if(i >= 2) _xor(d, d, i == 2 ? bind : &f[_emm_step[i][0] - 8], 8);
+		
+		memcpy(k, e, 7);
+		_xor(k, k, &f[_emm_step[i][0]], _emm_step[i][1]);
+		_encrypt(g, d, k);
+	}
+	
+	memcpy(&f[EMM_DATA], d, 8);
+}
+
+/* Decrypt the service key in an ECM, and bind it to the ECM's conditions and tiers */
+static void _service_key(eurocypher_asic_t *g, const eurocypher_t *e, uint8_t key[7])
+{
+	const uint8_t *ecm = e->ecm;
+	uint8_t d[8], p[8];
+	
+	memcpy(d, &ecm[ECM_KEY], 8);
+	_decrypt(g, d, e->ecm_key);
+	
+	memset(p, 0, 8);
+	memcpy(&p[0], &ecm[ECM_PERM], 2);
+	p[2] = ecm[ECM_OPTIONS];
+	p[5] = e->category;
+	p[6] = ecm[ECM_KEY_NUMBER];
+	p[7] = (e->state - 1) | 1;
+	
+	_mix(g, d, p, d);
+	_mix(g, d, &ecm[ECM_TIERS], d);
+	memcpy(key, d, 7);
+}
+
+/* Begin deriving the control word for an interval */
+static void _job_start(eurocypher_t *e, const uint8_t seed[4], uint32_t cafcnt)
+{
+	eurocypher_job_t *j = &e->job;
 	uint8_t data[8];
 	
 	/* Copy the seed first, it may point into the job being reset */
 	memcpy(data, seed, 4);
-	data[4] = (cafcnt >>  0) & 0xFF;
-	data[5] = (cafcnt >>  8) & 0xFF;
-	data[6] = (cafcnt >> 16) & 0x0F;
-	data[7] = 0x00;
+	_put20(&data[4], cafcnt);
+	data[7] = e->key_number;
 	
 	memset(j, 0, sizeof(eurocypher_job_t));
 	memcpy(j->seed, data, 4);
 	j->cafcnt = cafcnt;
 	
-	/* First run: the seed and the frame count */
+	/* First run: the seed, the frame count and the key number */
 	_asic_load(&j->asic, data);
 	_asic_start_run(&j->asic, FIRST_RUN_MODE);
 	
 	j->phase = JOB_FIRST_RUN;
 }
 
-/* Continue a derivation for at most budget cipher clocks, or to the end if
- * budget is 0. Returns 1 when the control word is ready */
-static int _job_step(eurocypher_job_t *j, uint32_t budget)
+/* Continue a derivation for budget cipher clocks, 0 for no limit. Returns 1 when done */
+static int _job_step(eurocypher_t *e, uint32_t budget)
 {
+	eurocypher_job_t *j = &e->job;
 	eurocypher_asic_t *g = &j->asic;
-	int i;
+	int i, w;
 	
 	if(j->phase == JOB_FIRST_RUN)
 	{
@@ -377,7 +714,7 @@ static int _job_step(eurocypher_job_t *j, uint32_t budget)
 		/* Mask and shuffle the output of the first run */
 		for(i = 0; i < 8; i++)
 		{
-			j->block[i] = _asic_read_byte(g) ^ _free_access_mask[i];
+			j->block[i] = _asic_read_byte(g) ^ e->mask[i];
 		}
 		
 		_shuffle(g, &j->block[0]);
@@ -386,7 +723,19 @@ static int _job_step(eurocypher_job_t *j, uint32_t budget)
 		/* Second run: the shuffled block */
 		_asic_wait(g, 0);
 		_asic_load(g, j->block);
-		_asic_start_run(g, _lut[j->seed[0] & 0x7F]);
+		
+		if(e->conditional && (j->cafcnt % FAST_PERIOD) == 0)
+		{
+			/* No run, and the first two bytes read are not used */
+			j->bit_clocks = FAST_BIT;
+			_asic_read(g, FAST_BIT);
+			_asic_read(g, FAST_BIT);
+		}
+		else
+		{
+			j->bit_clocks = SLOW_BIT;
+			_asic_start_run(g, _lut[j->seed[0] & 0x7F]);
+		}
 		
 		j->phase = JOB_SECOND_RUN;
 	}
@@ -398,18 +747,22 @@ static int _job_step(eurocypher_job_t *j, uint32_t budget)
 			return(0);
 		}
 		
-		/* The output is the next interval's seed, then the control word */
+		/* The output is the next interval's seed, then the control words */
 		for(i = 0; i < 4; i++)
 		{
-			j->chain[i] = _asic_read_byte(g);
+			j->chain[i] = _asic_read(g, j->bit_clocks);
 		}
 		
-		for(i = 0; i < 8; i++)
+		/* A conditional receiver is given a second word, for the picture */
+		for(w = 0; w < 2; w++)
 		{
-			j->cw[i] = _asic_read_byte(g);
+			for(i = 0; i < 8; i++)
+			{
+				j->cw[w][i] = (w && !e->conditional ? j->cw[0][i] : _asic_read(g, j->bit_clocks));
+			}
+			
+			j->cw[w][7] &= 0x0F;
 		}
-		
-		j->cw[7] &= 0x0F;
 		
 		j->phase = JOB_DONE;
 	}
@@ -417,8 +770,7 @@ static int _job_step(eurocypher_job_t *j, uint32_t budget)
 	return(j->phase == JOB_DONE);
 }
 
-/* Pack a control word for the MAC PRBS. The 60 bits are sent LSByte first
- * with the bits of each byte reversed */
+/* Pack a control word for the MAC PRBS: LSByte first, the bits of each byte reversed */
 static uint64_t _cw_to_iw(const uint8_t cw[8])
 {
 	uint64_t iw = 0;
@@ -454,31 +806,7 @@ static uint16_t _crc16(const uint8_t *data, int len)
 	return(crc);
 }
 
-/* Send the ECM for the current interval */
-static void _send_ecm(vid_t *s)
-{
-	eurocypher_t *e = &s->mac.ei;
-	uint8_t *pkt = e->ecm_pkt;
-	uint16_t crc;
-	
-	memset(pkt, 0, MAC_PAYLOAD_BYTES);
-	
-	pkt[0] = 0x3F;                                       /* Broadcast message */
-	pkt[1] = 0x0B;                                       /* Length, including this byte */
-	pkt[2] = 0x40;                                       /* Message type */
-	pkt[3] = (e->cafcnt >>  0) & 0xFF;                   /* CAFCNT */
-	pkt[4] = (e->cafcnt >>  8) & 0xFF;
-	pkt[5] = ((e->cafcnt >> 16) & 0x0F) | ECM_FLAGS;
-	memcpy(&pkt[6], e->seed, 4);                         /* Seed */
-	
-	crc = _crc16(&pkt[1], 9);
-	pkt[10] = (crc >> 0) & 0xFF;
-	pkt[11] = (crc >> 8) & 0xFF;
-	
-	mac_golay_encode(pkt + 1, 30);
-	mac_write_packet(s, 0, EUROCYPHER_ECM_ADDR, 0, pkt, 0);
-}
-
+/* Append the CRC to a message of len bytes */
 static void _add_crc(uint8_t *msg, int len)
 {
 	uint16_t crc = _crc16(msg, len);
@@ -487,21 +815,61 @@ static void _add_crc(uint8_t *msg, int len)
 	msg[len + 1] = (crc >> 8) & 0xFF;
 }
 
+/* Send the free access ECM for the current interval */
+static void _send_ecm_free(vid_t *s)
+{
+	eurocypher_t *e = &s->mac.ei;
+	uint8_t *pkt = e->pkt;
+	
+	memset(pkt, 0, MAC_PAYLOAD_BYTES);
+	
+	pkt[0] = PT_BROADCAST;
+	pkt[1] = 0x0B;                                       /* Length, including this byte */
+	pkt[2] = 0x40;                                       /* Message type */
+	_put20(&pkt[3], e->cafcnt);                          /* CAFCNT */
+	pkt[5] |= ECM_FLAGS;
+	memcpy(&pkt[6], e->seed, 4);                         /* Seed */
+	_add_crc(&pkt[1], 9);
+	
+	mac_golay_encode(pkt + 1, 30);
+	mac_write_packet(s, 0, EUROCYPHER_ECM_ADDR, 0, pkt, 0);
+}
+
+/* Send the EMM, split over packets that each start with the unit address */
+static void _send_emm(vid_t *s)
+{
+	eurocypher_t *e = &s->mac.ei;
+	uint8_t *pkt = e->pkt;
+	int i, c, len;
+	
+	for(c = i = 0; i < e->emm_len; i += len, c++)
+	{
+		len = e->emm_len - i;
+		
+		if(len > PACKET_DATA - 5)
+		{
+			len = PACKET_DATA - 5;
+		}
+		
+		memset(pkt, 0, MAC_PAYLOAD_BYTES);
+		
+		pkt[0] = PT_UNIT;
+		memcpy(&pkt[1], e->unit, 5);
+		memcpy(&pkt[6], &e->emm[i], len);
+		
+		mac_golay_encode(pkt + 1, 30);
+		mac_write_packet(s, 0, EUROCYPHER_EMM_ADDR, c, pkt, 0);
+	}
+}
+
 /* -=- Now and next programme -=- */
 
-#define PT_BROADCAST 0x3F
-#define PT_CATEGORY  0xC7
-
-#define PACKET_DATA 45
-#define CATEGORY 0xEC
 #define MSG_PROGRAMME_NAME 0x04
 #define MSG_LOCALE 0xFC
 #define NAME_FLAGS 0x1F
-#define NAME_ATTRIBUTE 0b10110000
-#define INFO_LENGTH 44
-#define INFO_END_FLAGS ECM_FLAGS
+#define NAME_ATTRIBUTE 0b00000001
 #define INFO_MODE 0x01
-#define RATING 1
+#define RATING 2
 #define LOCALE_FLAGS 0x25
 #define PROGRAMME_INTERVALS 703
 #define NOW_NEXT_PERIOD (4 * EUROCYPHER_ECM_INTERVAL)
@@ -510,7 +878,7 @@ static void _add_crc(uint8_t *msg, int len)
 static const char *_programme_name = "     BSB PROGRAMMING\x90     by hacktv\x94 \x94 ";
 
 static const char *_rating_names =
-	"U   " "PG  " "PG12" "15  " "18  " "    " "    ";
+	"U   " "PG  " "PG12" "15  " "18  " "R   " "XXX ";
 
 static const char *_currency = "#  ";
 
@@ -543,25 +911,27 @@ static void _programme_name_packet(uint8_t pkt[MAC_PAYLOAD_BYTES], int programme
 	_finish_packet(pkt, msg);
 }
 
-static void _programme_info_packet(uint8_t pkt[MAC_PAYLOAD_BYTES], int programme, uint32_t end, uint32_t cafcnt)
+/* A programme's guide entry, which in conditional mode is also the ECM */
+static void _programme_packet(const eurocypher_t *e, uint8_t pkt[MAC_PAYLOAD_BYTES], uint32_t programme)
 {
 	uint8_t *msg = &pkt[2];
-	uint32_t window = PROGRAMME_INTERVALS;
 	
 	memset(pkt, 0, MAC_PAYLOAD_BYTES);
 	
 	pkt[0] = PT_CATEGORY;
-	pkt[1] = CATEGORY;
-	msg[0] = INFO_LENGTH;                                /* Length, including this byte and the CRC */
-	msg[1] = programme & 3;                              /* Programme number */
-	msg[3] = (window >>  0) & 0xFF;                      /* Programme length in intervals */
-	msg[4] = (window >>  8) & 0xFF;
-	msg[5] = (window >> 16) & 0x0F;
-	msg[6] = (end >>  0) & 0xFF;                         /* Interval the programme ends in */
-	msg[7] = (end >>  8) & 0xFF;
-	msg[8] = ((end >> 16) & 0x0F) | ((cafcnt & 1) << 4) | INFO_END_FLAGS;
-	msg[28] = INFO_MODE;
-	msg[29] = RATING << 4;
+	pkt[1] = e->category;
+	memcpy(msg, e->ecm, ECM_BYTES);
+	
+	msg[ECM_PROGRAMME] = programme & 3;
+	_put20(&msg[ECM_WINDOW], PROGRAMME_INTERVALS);
+	_put20(&msg[ECM_END], (programme + 1) * PROGRAMME_INTERVALS - 1);
+	msg[ECM_END + 2] |= ((e->cafcnt & 1) << 4) | (e->conditional ? 0 : ECM_FLAGS);
+	msg[ECM_RATING] = RATING << 4;
+	
+	if(e->conditional)
+	{
+		memcpy(&msg[ECM_SEED], e->seed, 4);
+	}
 	
 	_finish_packet(pkt, msg);
 }
@@ -585,11 +955,10 @@ static void _locale_packet(uint8_t pkt[MAC_PAYLOAD_BYTES])
 
 static void _send_now_next(vid_t *s, int frame)
 {
+	eurocypher_t *e = &s->mac.ei;
 	uint8_t pkt[MAC_PAYLOAD_BYTES];
 	uint8_t fcnt = frame & 0xFF;
-	uint32_t cafcnt = ((uint32_t) frame >> 8) & 0xFFFFF;
-	uint32_t programme = (cafcnt + 1) / PROGRAMME_INTERVALS;
-	uint32_t end;
+	uint32_t programme = (e->cafcnt + 1) / PROGRAMME_INTERVALS;
 	int info;
 	
 	if(fcnt % LOCALE_PERIOD == 64)
@@ -608,10 +977,12 @@ static void _send_now_next(vid_t *s, int frame)
 	default: return;
 	}
 	
+	/* In conditional mode the ECM is the current programme's entry */
+	if(info && e->conditional && fcnt % NOW_NEXT_PERIOD == EUROCYPHER_ECM_INTERVAL) return;
+	
 	if(info)
 	{
-		end = ((programme + 1) * PROGRAMME_INTERVALS - 1) & 0xFFFFF;
-		_programme_info_packet(pkt, programme, end, cafcnt);
+		_programme_packet(e, pkt, programme);
 	}
 	else
 	{
@@ -636,44 +1007,49 @@ static void _show_ecm(eurocypher_t *e)
 	fprintf(stderr, "\n| %05X  | ", e->cafcnt);
 	for(i = 0; i < 4; i++) fprintf(stderr, "%02X ", e->seed[i]);
 	fprintf(stderr, "| ");
-	for(i = 0; i < 8; i++) fprintf(stderr, "%02X ", e->cw[i]);
+	for(i = 0; i < 8; i++) fprintf(stderr, "%02X ", e->cw[0][i]);
 	fprintf(stderr, "| ");
-	for(i = 0; i < 8; i++) fprintf(stderr, "%02X ", (uint8_t) ((e->iw >> (i * 8)) & 0xFF));
+	for(i = 0; i < 8; i++) fprintf(stderr, "%02X ", (uint8_t) ((e->iw[0][1] >> (i * 8)) & 0xFF));
 	fprintf(stderr, "| ");
 	for(i = 0; i < 4; i++) fprintf(stderr, "%02X ", e->chain[i]);
 	fprintf(stderr, "|");
+	
+	if(e->conditional)
+	{
+		fprintf(stderr, " picture: ");
+		for(i = 0; i < 8; i++) fprintf(stderr, "%02X ", e->cw[1][i]);
+	}
 }
 
-/* Switch to the control word for a new interval and begin the next one */
+/* Switch to the control words for a new interval and begin the next one */
 static void _begin_interval(vid_t *s, uint32_t cafcnt)
 {
 	eurocypher_t *e = &s->mac.ei;
 	uint8_t seed[4];
-	int i;
+	int w;
 	
 	if(e->job.phase == JOB_IDLE || e->job.cafcnt != cafcnt)
 	{
 		/* Nothing was prepared for this interval, start with a random seed */
-		for(i = 0; i < 4; i++)
-		{
-			seed[i] = rand() & 0xFF;
-		}
-		
-		_job_start(&e->job, seed, cafcnt);
+		_random(seed, 4);
+		_job_start(e, seed, cafcnt);
 	}
 	
-	_job_step(&e->job, 0);
-	
-	e->last_iw = e->iw;
+	_job_step(e, 0);
 	
 	e->cafcnt = cafcnt;
 	memcpy(e->seed, e->job.seed, 4);
-	memcpy(e->cw, e->job.cw, 8);
 	memcpy(e->chain, e->job.chain, 4);
-	e->iw = _cw_to_iw(e->cw);
+	memcpy(e->cw, e->job.cw, sizeof(e->cw));
 	
 	/* The receiver seeds the next interval from this one, so do the same */
-	_job_start(&e->job, e->chain, (cafcnt + 1) & 0xFFFFF);
+	_job_start(e, e->chain, (cafcnt + 1) & 0xFFFFF);
+	
+	for(w = 0; w < 2; w++)
+	{
+		e->iw[w][0] = e->iw[w][1];
+		e->iw[w][1] = _cw_to_iw(e->cw[w]);
+	}
 	
 	if(s->conf.showecm)
 	{
@@ -681,25 +1057,213 @@ static void _begin_interval(vid_t *s, uint32_t cafcnt)
 	}
 }
 
+/* Parse len bytes of hex, ignoring spaces and colons */
+static int _hex(uint8_t *out, int len, const char *str)
+{
+	const char *s = str;
+	int i, n;
+	
+	for(i = 0; i < len * 2; s++)
+	{
+		if(*s == ' ' || *s == ':') continue;
+		
+		if(*s >= '0' && *s <= '9') n = *s - '0';
+		else if(*s >= 'A' && *s <= 'F') n = *s - 'A' + 10;
+		else if(*s >= 'a' && *s <= 'f') n = *s - 'a' + 10;
+		else return(VID_ERROR);
+		
+		if((i & 1) == 0) out[i >> 1] = n << 4;
+		else out[i >> 1] |= n;
+		
+		i++;
+	}
+	
+	for(; *s; s++)
+	{
+		if(*s != ' ' && *s != ':') return(VID_ERROR);
+	}
+	
+	return(VID_OK);
+}
+
+/* Parse a 36-bit unit address in hex, with or without a leading 0x */
+static int _unit_address(const char *str, uint64_t *address)
+{
+	char *end;
+	
+	*address = strtoull(str, &end, 16);
+	
+	if(end == str || strpbrk(str, "+-") || *address >> 36) return(VID_ERROR);
+	
+	while(isspace((unsigned char) *end)) end++;
+	
+	return(*end ? VID_ERROR : VID_OK);
+}
+
+/* Build the EMM that delivers the ECM key to one unit */
+static int _init_emm(eurocypher_t *e, eurocypher_asic_t *g, const char *unit)
+{
+	uint8_t f[EMM_FIELDS];
+	uint8_t *m = e->emm;
+	uint64_t address;
+	int i;
+	
+	if(_unit_address(unit, &address) != VID_OK)
+	{
+		fprintf(stderr, "The Eurocypher unit address must be a hex number of up to 9 digits, such as 0xEE019645D.\n");
+		return(VID_ERROR);
+	}
+	
+	for(i = 0; i < 5; i++)
+	{
+		e->unit[i] = (address >> (i * 8)) & 0xFF;
+	}
+	
+	/* The receiver sets the top bit of the permissions itself */
+	memset(f, 0, EMM_FIELDS);
+	memcpy(f, _emm_fields, sizeof(_emm_fields));
+	f[EMM_PERM + 63] = 0x80;
+	
+	/* Encrypt the ECM key and its number, which is also the tag, for this unit */
+	f[EMM_CATEGORY] = e->category;
+	f[EMM_TAG] = e->key_number;
+	_emm_seal(g, e->unit, f, e->ecm_key);
+	
+	/* The EMM as sent: the fields the control byte names, then a count of permission bytes */
+	*(m++) = 0;
+	*(m++) = EMM_TYPE;
+	*(m++) = f[EMM_CTRL];
+	*(m++) = 0x5A;
+	*(m++) = f[EMM_TAG];
+	memcpy(m, &f[EMM_DATA], 8); m += 8;
+	*(m++) = 0x00;
+	memcpy(m, &f[EMM_SELECT], 9); m += 9;
+	*(m++) = 0xD6;
+	*(m++) = f[EMM_CATEGORY];
+	*(m++) = 0x00;
+	*(m++) = 1;
+	*(m++) = f[EMM_PERM];
+	
+	e->emm_len = m - e->emm + 2;
+	e->emm[0] = e->emm_len;
+	_add_crc(e->emm, e->emm_len - 2);
+	
+	return(VID_OK);
+}
+
+/* Take the key dependent ECM fields from a receiver's own ECM, whose ECM key is not known */
+static int _init_captured(eurocypher_t *e, const char *hex)
+{
+	uint8_t c[CAP_BYTES];
+	
+	if(_hex(c, CAP_BYTES, hex) != VID_OK)
+	{
+		fprintf(stderr, "The Eurocypher ECM parameters must be %d hex bytes.\n", CAP_BYTES);
+		return(VID_ERROR);
+	}
+	
+	e->category = c[CAP_CATEGORY];
+	e->key_number = c[CAP_KEY_NUMBER];
+	e->ecm[ECM_KEY_NUMBER] = c[CAP_KEY_NUMBER];
+	e->ecm[ECM_OPTIONS] = c[CAP_OPTIONS];
+	memcpy(&e->ecm[ECM_PERM], &c[CAP_PERM], 2);
+	e->ecm[ECM_MODE] = c[CAP_MODE];
+	memcpy(&e->ecm[ECM_TIERS], &c[CAP_TIERS], 8);
+	memcpy(&e->ecm[ECM_KEY], &c[CAP_KEY], 16);
+	
+	fprintf(stderr, "Eurocypher: the ECM belongs to another receiver, so the picture will not descramble here.\n");
+	
+	return(VID_OK);
+}
+
+/* Prepare the ECM and its service key, and the EMM if a unit address was given */
+static int _init_conditional(eurocypher_t *e, const char *captured, const char *unit)
+{
+	eurocypher_asic_t g;
+	int i;
+	
+	memset(&g, 0, sizeof(eurocypher_asic_t));
+	
+	e->conditional = 1;
+	e->key_number = KEY_NUMBER;
+	
+	/* The last key selection byte also binds the service key */
+	e->state = _emm_fields[EMM_SELECT + 2];
+	
+	memcpy(e->ecm, _ecm_fields, ECM_BYTES);
+	e->ecm[ECM_KEY_NUMBER] = e->key_number;
+	memcpy(e->ecm_key, _ecm_key, 7);
+	
+	if(captured)
+	{
+		if(_init_captured(e, captured) != VID_OK)
+		{
+			return(VID_ERROR);
+		}
+	}
+	else
+	{
+		/* Any block decrypts to some service key, so a random one will do */
+		_random(&e->ecm[ECM_KEY], 16);
+		
+		/* The second key is filler, but a unit stops at a zero one */
+		e->ecm[ECM_KEY2] |= 0x01;
+		
+		/* The service key takes the place of the free access mask */
+		_service_key(&g, e, e->mask);
+		
+		for(e->mask[7] = 0, i = 0; i < 7; i++)
+		{
+			e->mask[7] ^= e->mask[i];
+		}
+	}
+	
+	return(unit ? _init_emm(e, &g, unit) : VID_OK);
+}
+
 int eurocypher_init(vid_t *s, const char *mode)
 {
 	eurocypher_t *e = &s->mac.ei;
+	int w;
 	
-	if(strcmp(mode, "conditional") == 0)
+	memset(e, 0, sizeof(eurocypher_t));
+	
+	e->category = CATEGORY;
+	
+	/* No interval has run yet, and zero is a real interval number */
+	e->cafcnt = 0xFFFFFFFF;
+	
+	if(strcmp(mode, "free") == 0)
 	{
-		fprintf(stderr, "Eurocypher conditional mode is not supported yet.\n");
-		return(VID_ERROR);
+		if(s->conf.eurocypher_ecm || s->conf.eurocypher_emm)
+		{
+			fprintf(stderr, "Eurocypher free access mode takes no ECM or EMM options.\n");
+			return(VID_ERROR);
+		}
+		
+		memcpy(e->mask, _free_access_mask, 8);
+		e->ecm[ECM_LEN] = ECM_BYTES;
+		e->ecm[ECM_MODE] = INFO_MODE;
 	}
-	else if(strcmp(mode, "free") != 0)
+	else if(strcmp(mode, "conditional") == 0)
+	{
+		if(_init_conditional(e, s->conf.eurocypher_ecm, s->conf.eurocypher_emm) != VID_OK)
+		{
+			return(VID_ERROR);
+		}
+	}
+	else
 	{
 		fprintf(stderr, "Unrecognised Eurocypher mode.\n");
 		return(VID_ERROR);
 	}
 	
-	memset(e, 0, sizeof(eurocypher_t));
-	
 	_begin_interval(s, 0);
-	e->last_iw = e->iw;
+	
+	for(w = 0; w < 2; w++)
+	{
+		e->iw[w][0] = e->iw[w][1];
+	}
 	
 	return(VID_OK);
 }
@@ -709,6 +1273,7 @@ void eurocypher_next_frame(vid_t *s, int frame)
 	eurocypher_t *e = &s->mac.ei;
 	uint32_t cafcnt = ((uint32_t) frame >> 8) & 0xFFFFF;
 	uint8_t fcnt = frame & 0xFF;
+	int i;
 	
 	if(cafcnt != e->cafcnt)
 	{
@@ -717,17 +1282,31 @@ void eurocypher_next_frame(vid_t *s, int frame)
 	else
 	{
 		/* Do a little of the next interval's derivation */
-		_job_step(&e->job, EUROCYPHER_CLOCKS_PER_FRAME);
+		_job_step(e, EUROCYPHER_CLOCKS_PER_FRAME);
 	}
 	
 	/* A new control word takes effect one frame after CAFCNT changes */
-	s->mac.cw = (fcnt == 0 ? e->last_iw : e->iw);
+	i = (fcnt == 0 ? 0 : 1);
+	s->mac.cw = e->iw[0][i];
+	s->mac.cw_video = e->iw[1][i];
 	
 	if((fcnt % EUROCYPHER_ECM_INTERVAL) == 1)
 	{
-		_send_ecm(s);
+		if(e->conditional)
+		{
+			_programme_packet(e, e->pkt, (cafcnt + 1) / PROGRAMME_INTERVALS);
+			mac_write_packet(s, 0, EUROCYPHER_ECM_ADDR, 0, e->pkt, 0);
+		}
+		else
+		{
+			_send_ecm_free(s);
+		}
+	}
+	
+	if(e->emm_len && (fcnt % EUROCYPHER_EMM_INTERVAL) == EUROCYPHER_EMM_INTERVAL / 2)
+	{
+		_send_emm(s);
 	}
 	
 	_send_now_next(s, frame);
 }
-

@@ -214,6 +214,7 @@ typedef struct {
 	
 	/* PRBS generators */
 	uint64_t cw;
+	uint64_t cw_video;        /* The picture's, which may differ */
 	uint64_t sr1;
 	uint64_t sr2;
 	uint64_t sr3;

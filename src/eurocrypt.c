@@ -1552,7 +1552,7 @@ void eurocrypt_next_frame(vid_t *vid, int frame)
 		int t = (frame >> 8) & 1;
 		
 		/* Fetch and update next CW */
-		vid->mac.cw = _update_cw(e, t);
+		vid->mac.cw = vid->mac.cw_video = _update_cw(e, t);
 		
 		/* Update the ECM packet */
 		if(e->mode->packet_type == EC_S)
