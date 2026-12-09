@@ -96,27 +96,27 @@ enum {
 	CAP_PERM       = 3,  /* 2 bytes */
 	CAP_MODE       = 5,
 	CAP_TIERS      = 6,  /* 8 bytes */
-	CAP_KEY        = 14, /* The two encrypted service keys, 8 bytes each */
+	CAP_KEY        = 14, /* The two encrypted session keys, 8 bytes each */
 	CAP_BYTES      = 30,
 };
 
 /* ECM fields in conditional mode */
 enum {
-	ECM_LEN        = 0,
-	ECM_PROGRAMME  = 1,
-	ECM_KEY_NUMBER = 2,
-	ECM_WINDOW     = 3,  /* Programme length in intervals */
-	ECM_END        = 6,  /* Interval the programme ends in, and the seed's parity */
-	ECM_OPTIONS    = 9,
-	ECM_PERM       = 10, /* Permissions the unit must and must not hold */
-	ECM_KEY        = 12, /* Service key encrypted with the ECM key, 8 bytes */
-	ECM_KEY2       = 20, /* The same, for a unit already holding the next ECM key */
-	ECM_MODE       = 28,
-	ECM_RATING     = 29,
-	ECM_TIERS      = 30, /* 8 bytes */
-	ECM_SEED       = 38,
-	ECM_CRC        = 42,
-	ECM_BYTES      = 44,
+	ECM_LEN          = 0,
+	ECM_PROGRAMME    = 1,
+	ECM_KEY_NUMBER   = 2,
+	ECM_WINDOW       = 3,  /* Programme length in intervals */
+	ECM_END          = 6,  /* Interval the programme ends in, and the seed's parity */
+	ECM_OPTIONS      = 9,
+	ECM_PERM         = 10, /* Permissions the unit must and must not hold */
+	ECM_SESSION_KEY  = 12, /* Session key encrypted with the ECM key, 8 bytes */
+	ECM_SESSION_KEY2 = 20, /* The same, for a unit already holding the next ECM key */
+	ECM_MODE         = 28,
+	ECM_RATING       = 29,
+	ECM_TIERS        = 30, /* 8 bytes */
+	ECM_SEED         = 38,
+	ECM_CRC          = 42,
+	ECM_BYTES        = 44,
 };
 
 enum {
@@ -651,13 +651,18 @@ static void _emm_seal(eurocypher_asic_t *g, const uint8_t unit[4], uint8_t *f, c
 	memcpy(&f[EMM_DATA], d, 8);
 }
 
-/* Decrypt the service key in an ECM, and bind it to the ECM's conditions and tiers */
-static void _service_key(eurocypher_asic_t *g, const eurocypher_t *e, uint8_t key[7])
+#define PROGRAMME_INTERVALS 703
+
+/* Each programme has its own session key, and a unit starts a programme one interval before the last one's end */
+#define SESSION_SLOT(cafcnt) ((((cafcnt) + 1) / PROGRAMME_INTERVALS) & 1)
+
+/* Decrypt a session key as sent in an ECM, and bind it to the ECM's conditions and tiers */
+static void _session_key(eurocypher_asic_t *g, const eurocypher_t *e, const uint8_t wrapped[8], uint8_t key[7])
 {
 	const uint8_t *ecm = e->ecm;
 	uint8_t d[8], p[8];
 	
-	memcpy(d, &ecm[ECM_KEY], 8);
+	memcpy(d, wrapped, 8);
 	_decrypt(g, d, e->ecm_key);
 	
 	memset(p, 0, 8);
@@ -670,6 +675,31 @@ static void _service_key(eurocypher_asic_t *g, const eurocypher_t *e, uint8_t ke
 	_mix(g, d, p, d);
 	_mix(g, d, &ecm[ECM_TIERS], d);
 	memcpy(key, d, 7);
+}
+
+/* Pick a new session key for one of the two programmes, and derive its control word mask */
+static void _new_session_key(eurocypher_t *e, int slot)
+{
+	eurocypher_asic_t g;
+	uint8_t *mask = e->mask[slot];
+	int i;
+	
+	memset(&g, 0, sizeof(eurocypher_asic_t));
+	
+	/* Any block decrypts to some session key, so random ones will do */
+	_random(e->session[slot][0], 8);
+	_random(e->session[slot][1], 8);
+	
+	/* A unit starts a programme from the seed in the ECM it was sent ahead */
+	_random(e->start[slot], 4);
+	
+	/* The session key takes the place of the free access mask */
+	_session_key(&g, e, e->session[slot][0], mask);
+	
+	for(mask[7] = 0, i = 0; i < 7; i++)
+	{
+		mask[7] ^= mask[i];
+	}
 }
 
 /* Begin deriving the control word for an interval */
@@ -711,7 +741,7 @@ static int _job_step(eurocypher_t *e, uint32_t budget)
 		/* Mask and shuffle the output of the first run */
 		for(i = 0; i < 8; i++)
 		{
-			j->block[i] = _asic_read_byte(g) ^ e->mask[i];
+			j->block[i] = _asic_read_byte(g) ^ e->mask[SESSION_SLOT(j->cafcnt)][i];
 		}
 		
 		_shuffle(g, &j->block[0]);
@@ -868,7 +898,6 @@ static void _send_emm(vid_t *s)
 #define INFO_MODE 0x01
 #define RATING 2
 #define LOCALE_FLAGS 0x25
-#define PROGRAMME_INTERVALS 703
 #define NOW_NEXT_PERIOD (4 * EUROCYPHER_ECM_INTERVAL)
 #define LOCALE_PERIOD 128
 
@@ -913,21 +942,28 @@ static void _programme_packet(const eurocypher_t *e, uint8_t pkt[MAC_PAYLOAD_BYT
 {
 	uint8_t *msg = &pkt[2];
 	
+	/* The entry of a programme yet to start carries the seed and parity of its first interval */
+	int ahead = e->rotate && programme != (e->cafcnt + 1) / PROGRAMME_INTERVALS;
+	uint32_t parity = ahead ? programme * PROGRAMME_INTERVALS - 1 : e->cafcnt;
+	
 	memset(pkt, 0, MAC_PAYLOAD_BYTES);
 	
 	pkt[0] = PT_CATEGORY;
 	pkt[1] = e->category;
 	memcpy(msg, e->ecm, ECM_BYTES);
+	/* The ECM carries the key twice: for a unit on this ECM key, and for one already on the next */
+	memcpy(&msg[ECM_SESSION_KEY], e->session[programme & 1][0], 8);
+	memcpy(&msg[ECM_SESSION_KEY2], e->session[programme & 1][1], 8);
 	
 	msg[ECM_PROGRAMME] = programme & 3;
 	_put20(&msg[ECM_WINDOW], PROGRAMME_INTERVALS);
 	_put20(&msg[ECM_END], (programme + 1) * PROGRAMME_INTERVALS - 1);
-	msg[ECM_END + 2] |= ((e->cafcnt & 1) << 4) | (e->conditional ? 0 : ECM_FLAGS);
+	msg[ECM_END + 2] |= ((parity & 1) << 4) | (e->conditional ? 0 : ECM_FLAGS);
 	msg[ECM_RATING] = RATING << 4;
 	
 	if(e->conditional)
 	{
-		memcpy(&msg[ECM_SEED], e->seed, 4);
+		memcpy(&msg[ECM_SEED], ahead ? e->start[programme & 1] : e->seed, 4);
 	}
 	
 	_finish_packet(pkt, msg);
@@ -1010,18 +1046,13 @@ static void _show_ecm(eurocypher_t *e)
 	fprintf(stderr, "| ");
 	for(i = 0; i < 4; i++) fprintf(stderr, "%02X ", e->chain[i]);
 	fprintf(stderr, "|");
-	
-	if(e->conditional)
-	{
-		fprintf(stderr, " picture: ");
-		for(i = 0; i < 8; i++) fprintf(stderr, "%02X ", e->cw[1][i]);
-	}
 }
 
 /* Switch to the control words for a new interval and begin the next one */
 static void _begin_interval(vid_t *s, uint32_t cafcnt)
 {
 	eurocypher_t *e = &s->mac.ei;
+	uint32_t next = (cafcnt + 1) & 0xFFFFF;
 	uint8_t seed[4];
 	int w;
 	
@@ -1039,8 +1070,14 @@ static void _begin_interval(vid_t *s, uint32_t cafcnt)
 	memcpy(e->chain, e->job.chain, 4);
 	memcpy(e->cw, e->job.cw, sizeof(e->cw));
 	
-	/* The receiver seeds the next interval from this one, so do the same */
-	_job_start(e, e->chain, (cafcnt + 1) & 0xFFFFF);
+	/* The receiver seeds the next interval from this one, or from the next programme's ECM if it starts there */
+	_job_start(e, e->rotate && (next + 1) % PROGRAMME_INTERVALS == 0 ? e->start[SESSION_SLOT(next)] : e->chain, next);
+	
+	/* A programme has just ended, so its slot is free for the one after the current */
+	if(e->rotate && (cafcnt + 1) % PROGRAMME_INTERVALS == 0)
+	{
+		_new_session_key(e, !SESSION_SLOT(cafcnt));
+	}
 	
 	for(w = 0; w < 2; w++)
 	{
@@ -1166,7 +1203,8 @@ static int _init_captured(eurocypher_t *e, const char *hex)
 	memcpy(&e->ecm[ECM_PERM], &c[CAP_PERM], 2);
 	e->ecm[ECM_MODE] = c[CAP_MODE];
 	memcpy(&e->ecm[ECM_TIERS], &c[CAP_TIERS], 8);
-	memcpy(&e->ecm[ECM_KEY], &c[CAP_KEY], 16);
+	memcpy(e->session[0], &c[CAP_KEY], sizeof(e->session[0]));
+	memcpy(e->session[1], &c[CAP_KEY], sizeof(e->session[1]));
 	
 	fprintf(stderr, "Eurocypher: the ECM belongs to another receiver, so the picture will not descramble here.\n");
 	
@@ -1186,11 +1224,10 @@ static uint32_t _fast_mask(uint32_t window)
 	return(mid ? 0xFF >> (2 - n) : 0);
 }
 
-/* Prepare the ECM and its service key, and the EMM if a unit address was given */
+/* Prepare the ECM and its session key, and the EMM if a unit address was given */
 static int _init_conditional(eurocypher_t *e, const char *captured, const char *unit)
 {
 	eurocypher_asic_t g;
-	int i;
 	
 	memset(&g, 0, sizeof(eurocypher_asic_t));
 	
@@ -1198,7 +1235,7 @@ static int _init_conditional(eurocypher_t *e, const char *captured, const char *
 	e->key_number = KEY_NUMBER;
 	e->fast_mask = _fast_mask(PROGRAMME_INTERVALS);
 	
-	/* The last key selection byte also binds the service key */
+	/* The last key selection byte also binds the session key */
 	e->state = _emm_fields[EMM_SELECT + 2];
 	
 	memcpy(e->ecm, _ecm_fields, ECM_BYTES);
@@ -1214,19 +1251,9 @@ static int _init_conditional(eurocypher_t *e, const char *captured, const char *
 	}
 	else
 	{
-		/* Any block decrypts to some service key, so a random one will do */
-		_random(&e->ecm[ECM_KEY], 16);
-		
-		/* The second key is filler, but a unit stops at a zero one */
-		e->ecm[ECM_KEY2] |= 0x01;
-		
-		/* The service key takes the place of the free access mask */
-		_service_key(&g, e, e->mask);
-		
-		for(e->mask[7] = 0, i = 0; i < 7; i++)
-		{
-			e->mask[7] ^= e->mask[i];
-		}
+		_new_session_key(e, 0);
+		_new_session_key(e, 1);
+		e->rotate = 1;
 	}
 	
 	return(unit ? _init_emm(e, &g, unit) : VID_OK);
@@ -1252,7 +1279,8 @@ int eurocypher_init(vid_t *s, const char *mode)
 			return(VID_ERROR);
 		}
 		
-		memcpy(e->mask, _free_access_mask, 8);
+		memcpy(e->mask[0], _free_access_mask, 8);
+		memcpy(e->mask[1], _free_access_mask, 8);
 		e->ecm[ECM_LEN] = ECM_BYTES;
 		e->ecm[ECM_MODE] = INFO_MODE;
 	}
