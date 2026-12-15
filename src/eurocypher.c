@@ -168,12 +168,24 @@ static const uint8_t _round_mode[24] = {
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0xE1,
 };
 
-/* The four secret keys of unit E019645D, recovered by power analysis */
-static const uint8_t _unit_keys[4][7] = {
-	{ 0x9A, 0x39, 0x49, 0x5A, 0x80, 0x40, 0xB3 },
-	{ 0x12, 0x71, 0xAF, 0x1E, 0x3D, 0x85, 0x05 },
-	{ 0x58, 0xD5, 0x9A, 0xE0, 0x7E, 0xCE, 0xC5 },
-	{ 0xFF, 0xAE, 0xDA, 0x58, 0xC8, 0x07, 0x3B },
+typedef struct {
+	uint8_t id[4];          /* Low 32 bits of the unit address, LSB first */
+	uint8_t keys[4][7];
+} _unit_t;
+
+static const _unit_t _units[] = {
+	{ { 0x5D, 0x64, 0x19, 0xE0 }, {
+		{ 0x9A, 0x39, 0x49, 0x5A, 0x80, 0x40, 0xB3 },
+		{ 0x12, 0x71, 0xAF, 0x1E, 0x3D, 0x85, 0x05 },
+		{ 0x58, 0xD5, 0x9A, 0xE0, 0x7E, 0xCE, 0xC5 },
+		{ 0xFF, 0xAE, 0xDA, 0x58, 0xC8, 0x07, 0x3B },
+	} },
+	{ { 0x1D, 0x0A, 0x18, 0xE0 }, {
+		{ 0xF5, 0x90, 0xF9, 0x24, 0xEC, 0x2D, 0xA0 },
+		{ 0x90, 0xA9, 0x82, 0xBE, 0x1A, 0x2F, 0xD6 },
+		{ 0xA9, 0xA7, 0x02, 0xCE, 0x15, 0xB6, 0x20 },
+		{ 0xEB, 0x2B, 0x48, 0xEE, 0x35, 0x86, 0xE0 },
+	} },
 };
 
 /* The ECM key, fixed so a unit that has it needs no further EMM */
@@ -597,9 +609,10 @@ static const uint8_t _emm_step[7][2] = {
 };
 
 /* Work out the EMM data block that a unit decrypts to the ECM key and its number */
-static void _emm_seal(eurocypher_asic_t *g, const uint8_t unit[4], uint8_t *f, const uint8_t ecm_key[7])
+static void _emm_seal(eurocypher_asic_t *g, const _unit_t *u, uint8_t *f, const uint8_t ecm_key[7])
 {
-	const uint8_t *keys[2] = { _unit_keys[f[EMM_SELECT] & 3], _unit_keys[(f[EMM_SELECT] >> 2) & 3] };
+	const uint8_t *keys[2] = { u->keys[f[EMM_SELECT] & 3], u->keys[(f[EMM_SELECT] >> 2) & 3] };
+	const uint8_t *unit = u->id;
 	uint8_t id[8], d[8], e[8], k[8], bind[8];
 	int i;
 	
@@ -896,7 +909,7 @@ static void _send_emm(vid_t *s)
 #define NAME_FLAGS 0x1F
 #define NAME_ATTRIBUTE 0b00000001
 #define INFO_MODE 0x01
-#define RATING 2
+#define RATING 1
 #define LOCALE_FLAGS 0x25
 #define NOW_NEXT_PERIOD (4 * EUROCYPHER_ECM_INTERVAL)
 #define LOCALE_PERIOD 128
@@ -1134,11 +1147,24 @@ static int _unit_address(const char *str, uint64_t *address)
 	return(*end ? VID_ERROR : VID_OK);
 }
 
+static const _unit_t *_find_unit(const uint8_t address[5])
+{
+	size_t i;
+	
+	for(i = 0; i < sizeof(_units) / sizeof(_units[0]); i++)
+	{
+		if(memcmp(_units[i].id, address, 4) == 0) return(&_units[i]);
+	}
+	
+	return(NULL);
+}
+
 /* Build the EMM that delivers the ECM key to one unit */
 static int _init_emm(eurocypher_t *e, eurocypher_asic_t *g, const char *unit)
 {
 	uint8_t f[EMM_FIELDS];
 	uint8_t *m = e->emm;
+	const _unit_t *u;
 	uint64_t address;
 	int i;
 	
@@ -1153,6 +1179,15 @@ static int _init_emm(eurocypher_t *e, eurocypher_asic_t *g, const char *unit)
 		e->unit[i] = (address >> (i * 8)) & 0xFF;
 	}
 	
+	/* An EMM can only be encrypted for a unit whose keys are known */
+	u = _find_unit(e->unit);
+	
+	if(u == NULL)
+	{
+		fprintf(stderr, "No keys are known for Eurocypher unit 0x%X%08X.\n", (unsigned) (address >> 32), (unsigned) (address & 0xFFFFFFFF));
+		return(VID_ERROR);
+	}
+	
 	/* The receiver sets the top bit of the permissions itself */
 	memset(f, 0, EMM_FIELDS);
 	memcpy(f, _emm_fields, sizeof(_emm_fields));
@@ -1161,7 +1196,7 @@ static int _init_emm(eurocypher_t *e, eurocypher_asic_t *g, const char *unit)
 	/* Encrypt the ECM key and its number, which is also the tag, for this unit */
 	f[EMM_CATEGORY] = e->category;
 	f[EMM_TAG] = e->key_number;
-	_emm_seal(g, e->unit, f, e->ecm_key);
+	_emm_seal(g, u, f, e->ecm_key);
 	
 	/* The EMM as sent: the fields the control byte names, then a count of permission bytes */
 	*(m++) = 0;
