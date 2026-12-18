@@ -27,14 +27,14 @@
 #define BUF_LEN 4096
 
 typedef struct {
-	
+
 	/* SoapySDR device and stream */
 	SoapySDRDevice *d;
 	SoapySDRStream *s;
-	
+
 	int scale;
 	int16_t txbuf[BUF_LEN * 2];
-	
+
 } soapysdr_t;
 
 static int _rf_write(void *private, const int16_t *iq_data, size_t samples)
@@ -44,14 +44,14 @@ static int _rf_write(void *private, const int16_t *iq_data, size_t samples)
 	int flags = 0;
 	int l;
 	int r;
-	
+
 	while(samples > 0)
 	{
 		if(rf->scale)
 		{
 			buffs[0] = rf->txbuf;
 			l = (samples > BUF_LEN ? BUF_LEN : samples);
-			
+
 			for(r = 0; r < 2 * l; r++)
 			{
 				rf->txbuf[r] = iq_data[r] * rf->scale / INT16_MAX;
@@ -62,36 +62,36 @@ static int _rf_write(void *private, const int16_t *iq_data, size_t samples)
 			buffs[0] = iq_data;
 			l = samples;
 		}
-		
+
 		samples -= l;
 		iq_data += l * 2;
-		
+
 		while(l > 0)
 		{
 			r = SoapySDRDevice_writeStream(rf->d, rf->s, buffs, l, &flags, 0, 100000);
-			
+
 			if(r <= 0)
 			{
 				return(RF_ERROR);
 			}
-			
+
 			l -= r;
 			buffs[0] = (int16_t *) buffs[0] + r * 2;
 		}
 	}
-	
+
 	return(RF_OK);
 }
 
 static int _rf_close(void *private)
 {
 	soapysdr_t *rf = private;
-	
+
 	SoapySDRDevice_deactivateStream(rf->d, rf->s, 0, 0);
 	SoapySDRDevice_closeStream(rf->d, rf->s);
-	
+
 	SoapySDRDevice_unmake(rf->d);
-	
+
 	return(RF_OK);
 }
 
@@ -102,94 +102,118 @@ int rf_soapysdr_open(rf_t *s, const char *device, unsigned int sample_rate, unsi
 	size_t length;
 	char *sn;
 	double fullscale;
-	
+
 	rf = calloc(1, sizeof(soapysdr_t));
 	if(!rf)
 	{
 		return(RF_OUT_OF_MEMORY);
 	}
-	
+
 	/* Display a list of devices */
 	results = SoapySDRDevice_enumerate(NULL, &length);
-	
+
 	if(length <= 0)
 	{
 		fprintf(stderr, "No SoapySDR devices found.\n");
 		free(rf);
 		return(RF_ERROR);
 	}
-	
+
 	/*for(i = 0; i < length; i++)
 	{
 		fprintf(stderr, "Found device #%ld: ", i);
-		
+
 		for(j = 0; j < results[i].size; j++)
 		{
 			fprintf(stderr, "%s=%s, ", results[i].keys[j], results[i].vals[j]);
 		}
-		
+
 		fprintf(stderr, "\n");
 	}*/
-	
+
 	SoapySDRKwargsList_clear(results, length);
-	
+
 	/* Prepare the device for output */
 	rf->d = SoapySDRDevice_makeStrArgs(device);
-	
+
 	if(rf->d == NULL)
 	{
 		fprintf(stderr, "SoapySDRDevice_make() failed: %s\n", SoapySDRDevice_lastError());
 		free(rf);
 		return(RF_ERROR);
 	}
-	
+
 	if(SoapySDRDevice_setSampleRate(rf->d, SOAPY_SDR_TX, 0, sample_rate) != 0)
 	{
 		fprintf(stderr, "SoapySDRDevice_setSampleRate() failed: %s\n", SoapySDRDevice_lastError());
 		free(rf);
 		return(RF_ERROR);
 	}
-	
+
 	if(SoapySDRDevice_setFrequency(rf->d, SOAPY_SDR_TX, 0, frequency_hz, NULL) != 0)
 	{
 		fprintf(stderr, "SoapySDRDevice_setFrequency() failed: %s\n", SoapySDRDevice_lastError());
 		free(rf);
 		return(RF_ERROR);
 	}
-	
+
 	if(SoapySDRDevice_setGain(rf->d, SOAPY_SDR_TX, 0, gain) != 0)
 	{
 		fprintf(stderr, "SoapySDRDevice_setGain() failed: %s\n", SoapySDRDevice_lastError());
 		free(rf);
 		return(RF_ERROR);
 	}
-	
+
 	if(antenna && SoapySDRDevice_setAntenna(rf->d, SOAPY_SDR_TX, 0, antenna) != 0)
 	{
 		fprintf(stderr, "SoapySDRDevice_setAntenna() failed: %s\n", SoapySDRDevice_lastError());
 		free(rf);
 		return(RF_ERROR);
 	}
-	
+	/* Apply SoapyFL2K-specific DAC clock setting */
+	SoapySDRKwargs args =
+    SoapySDRKwargs_fromString(device ? device : "");
+
+	const char *driver = SoapySDRKwargs_get(&args, "driver");
+	const char *dac_rate = SoapySDRKwargs_get(&args, "dac_rate");
+
+	if(driver && strcmp(driver, "fl2k") == 0 && dac_rate)
+	{
+    if(SoapySDRDevice_writeSetting(rf->d, "dac_rate", dac_rate) != 0)
+    {
+        fprintf(stderr, "Failed to set FL2K DAC clock: %s\n",
+                SoapySDRDevice_lastError());
+
+        SoapySDRKwargs_clear(&args);
+        SoapySDRDevice_unmake(rf->d);
+        free(rf);
+        return(RF_ERROR);
+    }
+
+    fprintf(stderr, "Requested FL2K DAC clock: %s Hz\n", dac_rate);
+	}
+
+	SoapySDRKwargs_clear(&args);
+
 	/* Query the native stream format, see if we need to scale the output */
 	sn = SoapySDRDevice_getNativeStreamFormat(rf->d, SOAPY_SDR_TX, 0, &fullscale);
 	if(sn && strcmp(sn, "CS16") == 0)
 	{
 		rf->scale = fullscale;
-		
+
 		/* Always use an odd value (eg. 2048 gets adjusted to 2047) */
 		if((rf->scale & 1) == 0)
 		{
 			rf->scale--;
 		}
-		
+
 		/* No scaling necessary if the full scale is accepted */
 		if(rf->scale < 0 || rf->scale >= INT16_MAX)
 		{
 			rf->scale = 0;
 		}
 	}
-	
+
 #if defined(SOAPY_SDR_API_VERSION) && (SOAPY_SDR_API_VERSION >= 0x00080000)
 	rf->s = SoapySDRDevice_setupStream(rf->d, SOAPY_SDR_TX, "CS16", NULL, 0, NULL);
 	if(rf->s == NULL)
@@ -201,14 +225,34 @@ int rf_soapysdr_open(rf_t *s, const char *device, unsigned int sample_rate, unsi
 		free(rf);
 		return(RF_ERROR);
 	}
-	
-	SoapySDRDevice_activateStream(rf->d, rf->s, 0, 0, 0);
-	
+
+	if(SoapySDRDevice_activateStream(rf->d, rf->s, 0, 0, 0) != 0)
+	{
+    fprintf(stderr, "SoapySDR activation failed: %s\n",
+            SoapySDRDevice_lastError());
+
+    SoapySDRDevice_closeStream(rf->d, rf->s);
+    SoapySDRDevice_unmake(rf->d);
+    free(rf);
+    return(RF_ERROR);
+	}
+
+	if(device && strstr(device, "driver=fl2k"))
+	{
+    char *clock = SoapySDRDevice_readSensor(
+        rf->d, "dac_clock_mhz");
+
+    if(clock)
+    {
+        fprintf(stderr, "Actual FL2K DAC clock: %s MHz\n", clock);
+        SoapySDR_free(clock);
+    }
+	}
+
 	/* Register the callback functions */
 	s->ctx = rf;
 	s->write = _rf_write;
 	s->close = _rf_close;
-	
+
 	return(RF_OK);
 }
-
