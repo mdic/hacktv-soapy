@@ -193,6 +193,27 @@ int rf_soapysdr_open(rf_t *s, const char *device, unsigned int sample_rate, unsi
     fprintf(stderr, "Requested FL2K DAC clock: %s Hz\n", dac_rate);
 	}
 
+	const char *interp_mode =
+    SoapySDRKwargs_get(&args, "interp_mode");
+
+	if(driver && strcmp(driver, "fl2k") == 0 && interp_mode)
+	{
+    if(SoapySDRDevice_writeSetting(
+        rf->d, "interp_mode", interp_mode) != 0)
+    {
+        fprintf(stderr, "Failed to set interpolation mode: %s\n",
+                SoapySDRDevice_lastError());
+
+        SoapySDRKwargs_clear(&args);
+        SoapySDRDevice_unmake(rf->d);
+        free(rf);
+        return(RF_ERROR);
+    }
+
+    fprintf(stderr, "FL2K interpolation mode: %s\n",
+            interp_mode);
+	}
+
 	SoapySDRKwargs_clear(&args);
 
 	/* Query the native stream format, see if we need to scale the output */
