@@ -1,12 +1,11 @@
 -[ HackTV - Analogue TV transmitter for the HackRF ]-
 
-This is a fork of https://github.com/fsphil/hacktv with some additional features
-added. Most of them are those which I personally use, though not necessarily
-warrant inclusions into original source.
+This is a fork of https://github.com/captainjack64/hacktv
+It improves SoapyFL2K compatibility by explicitly applying the requested DAC clock through the SoapySDR settings API. Adds stream activation error handling and actual DAC clock reporting for easier debugging, while preserving the native FL2K backend.
 
-I will try and keep this as up to date as possible with official releases.
+**All credits for original code goes to author (fsphil) and (captainjack64)**
 
-**All credit for original code goes to author (fsphil)**
+captainjack64 original changelog
 
 2021-11-10
 Rework Videocrypt routines for, hopefully, easier reading and adding new modes.
@@ -24,7 +23,7 @@ Once the program number has been enabled, it will stay enabled. Specifying a pro
 cards with no credits loaded.
 
 2021-09-25
-Add maturing rating to Eurocrypt for use with official cards. 
+Add maturing rating to Eurocrypt for use with official cards.
 Takes values from 0 (disabled) to 15.
   Enable with --ec-mat-rating <0-15>
 
@@ -57,10 +56,10 @@ Removed references to "Smartcrypt" - a similar cut and rotate system but likely 
 Added option to specify Syster permutation table to use.
 
 2020-10-23:
-A few changes to Eurocrypt, including the addition of EMMs for Eurocrypt-M. 
+A few changes to Eurocrypt, including the addition of EMMs for Eurocrypt-M.
 
 To test it, program your card with the newly supplied Multimac PIC files
-and run hacktv using Eurocrypt mode "tv3update". The card will update 
+and run hacktv using Eurocrypt mode "tv3update". The card will update
 within 30 seconds.
 
 2020-08-05:
@@ -70,13 +69,13 @@ Added Videocrypt PPV mode for use with old phone cards
     Card serial are bits 0 to 39 (each of the five bytes bit-reversed)
     Card key are bits 40 to 49 (each byte is bit reversed)
     Put this data in _ppv_card_data[] in videocrypt.c
-  
+
   Alternatively:
   - Use --showserial parameter to display card's serial on screen
-  - Use --findkey to brute force the two random bytes. 
+  - Use --findkey to brute force the two random bytes.
     You need to watch the screen until it clears and it may take up to 45 hours!
     If the process is interrupted, you can change starting values in videocrypt.c
-    
+
     /* Starting keys */
     _ppv_card_data[5] = 0x00; /* Key a */
     _ppv_card_data[6] = 0x00; /* Key b */
@@ -109,7 +108,7 @@ Added ability to use Videocrypt I and II together in most modes.
 Some updates to Syster code.
 
 2020-01-09:
-Removed 'pirate' option from Syster. Use 'premiere-fa' mode and the updated hex file. 
+Removed 'pirate' option from Syster. Use 'premiere-fa' mode and the updated hex file.
 
 2020-01-07:
 All available Syster modes are now using random control words.
@@ -174,17 +173,17 @@ Extra options added:
 PAL FM deviation changed to 6000000 kHz and default signal level reduced to 0.8
 
 Conditional Videocrypt mode requires --key sky|tac parameter. This specifies
-which card you want to use to decode video. 
+which card you want to use to decode video.
 
-  sky09 = this works with an active Sky 09 series card and uses randomly generated 
+  sky09 = this works with an active Sky 09 series card and uses randomly generated
           control words.
-  sky11 = this works with an active Sky 11 series card (blue semi-oval logo) and 
+  sky11 = this works with an active Sky 11 series card (blue semi-oval logo) and
           uses two fixed control words.
-  tac   = this works with an active The Adult Channel or Eurotica card and uses 
+  tac   = this works with an active The Adult Channel or Eurotica card and uses
           randomly generated control words.
 
-  Hex files for "sky09" and "tac" modes are included in PIC directory to flash 
-  your own PIC16F84 based cards. Old pirate D2MAC cards based on this chip will 
+  Hex files for "sky09" and "tac" modes are included in PIC directory to flash
+  your own PIC16F84 based cards. Old pirate D2MAC cards based on this chip will
   work. These cards are also known as "Goldwafer" or "Multimac" - only PIC chip
   needs to be flashed. External EEPROM is not used.
 
@@ -288,4 +287,3 @@ https://github.com/steeviebops/jhacktv-gui - A cross platform GUI for hacktv wri
 
 
 -Philip Heron <phil@sanslogic.co.uk>
-
